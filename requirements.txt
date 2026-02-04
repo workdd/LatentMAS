@@ -4,3 +4,7 @@ numpy
 tqdm
 accelerate
 datasets
+# Optional: Install vLLM for vLLM backend support
+# pip install vllm
+# Optional: Install SGLang for SGLang backend support
+# pip install "sglang[all]"

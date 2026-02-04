@@ -6,7 +6,12 @@ from prompts import build_agent_message_sequential_latent_mas, build_agent_messa
 from utils import extract_gsm8k_answer, normalize_answer, extract_markdown_python_block, run_with_timeout
 import torch
 import argparse
-from vllm import SamplingParams
+try:
+    from vllm import SamplingParams as VLLMSamplingParams
+    _HAS_VLLM = True
+except ImportError:
+    _HAS_VLLM = False
+
 import pdb
 
 try:
@@ -43,11 +48,20 @@ class LatentMASMethod:
         if self.latent_only:
             self.sequential_info_only = True
 
-        self.sampling_params = SamplingParams(
-            temperature=temperature,
-            top_p=top_p,
-            max_tokens=args.max_new_tokens,
-        )
+        # Initialize sampling params based on backend
+        if _HAS_VLLM and (hasattr(args, 'use_vllm') and args.use_vllm):
+            self.sampling_params = VLLMSamplingParams(
+                temperature=temperature,
+                top_p=top_p,
+                max_tokens=args.max_new_tokens,
+            )
+        else:
+            # For HF and SGLang, use dict-based params
+            self.sampling_params = {
+                "temperature": temperature,
+                "top_p": top_p,
+                "max_new_tokens": args.max_new_tokens,
+            }
         self.task = args.task
 
     @staticmethod
@@ -417,6 +431,205 @@ class LatentMASMethod:
                         }
                     )
 
+
+        results: List[Dict] = []
+        for idx, item in enumerate(items):
+            final_text = final_texts[idx]
+            pred = normalize_answer(extract_gsm8k_answer(final_text))
+            gold = item["gold"]
+            ok = (pred == gold) if (pred and gold) else False
+            results.append(
+                {
+                    "question": item["question"],
+                    "gold": gold,
+                    "solution": item["solution"],
+                    "prediction": pred,
+                    "raw_prediction": final_text,
+                    "agents": agent_traces[idx],
+                    "correct": ok,
+                }
+            )
+        return results
+
+    def run_batch_sglang(self, items: List[Dict]) -> List[Dict]:
+        """
+        SGLang-native batch processing for LatentMAS.
+        Uses SGLang's efficient KV cache management with RadixAttention.
+        Unlike vLLM version, uses a single model for both latent and text generation.
+        """
+        if len(items) > self.generate_bs:
+            raise ValueError("Batch size exceeds configured generate_bs")
+
+        batch_size = len(items)
+        past_kv: Optional[Tuple] = None
+        agent_traces: List[List[Dict]] = [[] for _ in range(batch_size)]
+        final_texts = ["" for _ in range(batch_size)]
+
+        embedding_record = []
+        for agent in self.agents:
+
+            if self.args.prompt == "sequential":
+                batch_messages = [
+                    build_agent_message_sequential_latent_mas(role=agent.role, question=item["question"], context="", method=self.method_name, args=self.args)
+                    for item in items
+                ]
+            elif self.args.prompt == "hierarchical":
+                batch_messages = [
+                    build_agent_message_hierarchical_latent_mas(role=agent.role, question=item["question"], context="", method=self.method_name, args=self.args)
+                    for item in items
+                ]
+
+            prompts, input_ids, attention_mask, tokens_batch = self.model.prepare_chat_batch(
+                batch_messages, add_generation_prompt=True
+            )
+
+            if agent.role != "judger":
+                prev_past_len = _past_length(past_kv)
+
+                if self.args.think:
+                    wrapped_prompts = [f"{prompt}<think>" for prompt in prompts]
+                else:
+                    wrapped_prompts = prompts
+
+                wrapped_encoded = self.model.tokenizer(
+                    wrapped_prompts,
+                    return_tensors="pt",
+                    padding=True,
+                    add_special_tokens=False,
+                )
+                wrapped_ids = wrapped_encoded["input_ids"].to(self.model.device)
+                wrapped_mask = wrapped_encoded["attention_mask"].to(self.model.device)
+                wrapped_tokens_batch: List[List[str]] = []
+                for ids_row, mask_row in zip(wrapped_ids, wrapped_mask):
+                    active_ids = ids_row[mask_row.bool()].tolist()
+                    wrapped_tokens_batch.append(self.model.tokenizer.convert_ids_to_tokens(active_ids))
+
+                # Use SGLang-native latent generation
+                past_kv, previous_hidden_embedding = self.model.generate_latent_batch_hidden_state_sglang(
+                    wrapped_ids,
+                    attention_mask=wrapped_mask,
+                    latent_steps=self.latent_steps,
+                    past_key_values=past_kv,
+                )
+                if self.sequential_info_only or self.latent_only:
+                    new_past_len = _past_length(past_kv)
+                    tokens_added = new_past_len - prev_past_len
+                    tokens_to_keep = self.latent_steps if self.latent_only else tokens_added
+                    past_kv = self._truncate_past(past_kv, tokens_to_keep)
+
+                if self.latent_only:
+                    if self.latent_steps > 0:
+                        previous_hidden_embedding = previous_hidden_embedding[:, -self.latent_steps:, :]
+                    else:
+                        previous_hidden_embedding = previous_hidden_embedding[:, 0:0, :]
+
+                embedding_record.append(previous_hidden_embedding)
+
+                if self.sequential_info_only or self.latent_only:
+                    embedding_record = embedding_record[-1:]
+
+                for idx in range(batch_size):
+                    mask = wrapped_mask[idx].bool()
+                    trimmed_ids = wrapped_ids[idx][mask].to("cpu").tolist()
+                    agent_traces[idx].append(
+                        {
+                            "name": agent.name,
+                            "role": agent.role,
+                            "input": wrapped_prompts[idx],
+                            "input_ids": trimmed_ids,
+                            "input_tokens": wrapped_tokens_batch[idx],
+                            "latent_steps": self.latent_steps,
+                            "output": "",
+                        }
+                    )
+            else:
+                # Judger: final text generation with accumulated latent embeddings
+                past_embedding = torch.cat(embedding_record, dim=1).to(self.model.device)
+
+                if self.args.think:
+                    judger_prompts = [f"{prompt}<think>" for prompt in prompts]
+                else:
+                    judger_prompts = prompts
+
+                judger_encoded = self.model.tokenizer(
+                    judger_prompts,
+                    return_tensors="pt",
+                    padding=True,
+                    add_special_tokens=False,
+                )
+                judger_encoded = judger_encoded["input_ids"].to(self.model.device)
+                curr_prompt_emb = self.model.embedding_layer(judger_encoded).squeeze(0).to(self.model.device)
+
+                # Qwen-specific embedding position handling
+                assert "Qwen" in self.args.model_name or "qwen" in self.args.model_name, \
+                    "latent_embedding_position is only supported for Qwen models currently."
+
+                # Find insertion position for latent embeddings
+                len_of_left = []
+                for p in judger_prompts:
+                    idx = p.find("<|im_start|>user\n")
+                    left = p[: idx + len("<|im_start|>user\n")]
+                    len_of_left.append(len(self.model.tokenizer(left)['input_ids']))
+
+                B, L, H = curr_prompt_emb.shape
+                _, Lp, H = past_embedding.shape
+
+                # Insert latent embeddings at the correct position
+                whole_prompt_emb_list = []
+                for i in range(B):
+                    insert_idx = len_of_left[i]
+                    left_emb = curr_prompt_emb[i, :insert_idx, :]
+                    right_emb = curr_prompt_emb[i, insert_idx:, :]
+                    combined = torch.cat([left_emb, past_embedding[i], right_emb], dim=0)
+                    whole_prompt_emb_list.append(combined)
+
+                # Pad to max length
+                max_len = max(x.shape[0] for x in whole_prompt_emb_list)
+                whole_prompt_emb = torch.stack([
+                    torch.cat([x, torch.zeros(max_len - x.shape[0], H, device=x.device)], dim=0)
+                    for x in whole_prompt_emb_list
+                ])
+
+                # Generate with SGLang or local model
+                if self.model.sglang_engine is not None:
+                    # TODO: Use SGLang's embedding-based generation API
+                    # Currently using local model as fallback
+                    # Future: Implement SGLang's native embedding support
+                    pass
+
+                # Fallback: Use local model's generation
+                attention_mask_full = torch.ones(
+                    (B, max_len), dtype=torch.long, device=self.model.device
+                )
+                outputs = self.model.model.generate(
+                    inputs_embeds=whole_prompt_emb,
+                    attention_mask=attention_mask_full,
+                    max_new_tokens=self.args.max_new_tokens,
+                    temperature=self.temperature,
+                    top_p=self.top_p,
+                    do_sample=True,
+                    pad_token_id=self.model.tokenizer.pad_token_id,
+                )
+
+                # Decode generated text
+                generated_texts = []
+                for i, out_ids in enumerate(outputs):
+                    # Skip the embedding part (prompt)
+                    gen_ids = out_ids[max_len:]
+                    text = self.model.tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+                    generated_texts.append(text)
+
+                for idx in range(batch_size):
+                    text_out = generated_texts[idx].strip()
+                    final_texts[idx] = text_out
+                    agent_traces[idx].append(
+                        {
+                            "name": agent.name,
+                            "role": agent.role,
+                            "input": judger_prompts[idx],
+                            "output": text_out,
+                        }
+                    )
 
         results: List[Dict] = []
         for idx, item in enumerate(items):

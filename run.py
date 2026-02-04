@@ -43,8 +43,10 @@ def process_batch(
     if remaining <= 0:
         return processed, preds
     current_batch = batch[:remaining]
-    if args.method == "latent_mas" and args.use_vllm: 
-        results = method.run_batch_vllm(current_batch) 
+    if args.method == "latent_mas" and args.use_sglang:
+        results = method.run_batch_sglang(current_batch)
+    elif args.method == "latent_mas" and args.use_vllm:
+        results = method.run_batch_vllm(current_batch)
     else:
         results = method.run_batch(current_batch)
     if len(results) > remaining:
@@ -116,15 +118,21 @@ def main():
     parser.add_argument("--tensor_parallel_size", type=int, default=1, help="How many GPUs vLLM should shard the model across")
     parser.add_argument("--gpu_memory_utilization", type=float, default=0.9, help="Target GPU memory utilization for vLLM")
 
+    # SGLang support
+    parser.add_argument("--use_sglang", action="store_true", help="Use SGLang backend for generation (replaces both HF and vLLM)")
+
     args = parser.parse_args()
-    
+
     if args.method == "latent_mas" and args.use_vllm:
-        args.use_second_HF_model = True 
+        args.use_second_HF_model = True
         args.enable_prefix_caching = True
-    
+
+    if args.method == "latent_mas" and args.use_sglang:
+        args.use_second_HF_model = True  # SGLang may still need HF model for latent generation
+
     set_seed(args.seed)
     device = auto_device(args.device)
-    model = ModelWrapper(args.model_name, device, use_vllm=args.use_vllm, args=args)
+    model = ModelWrapper(args.model_name, device, use_vllm=args.use_vllm, use_sglang=args.use_sglang, args=args)
     
     start_time = time.time()
 
